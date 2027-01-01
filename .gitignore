@@ -11,6 +11,18 @@ build/
 .env.*
 !.env.example
 
+# Private keys and credentials
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.keystore
+credentials.json
+secrets.*
+*.secret
+.npmrc
+
 # Logs
 *.log
 npm-debug.log*
