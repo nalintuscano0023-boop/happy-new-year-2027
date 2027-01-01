@@ -48,3 +48,10 @@ desktop.ini
 
 # Testing
 coverage/
+
+# Temporary files
+*.tmp
+*.temp
+*.bak
+*.orig
+*~
