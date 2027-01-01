@@ -1,0 +1,108 @@
+name: Security Checks
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  schedule:
+    # Weekly re-audit catches newly disclosed advisories without new commits
+    - cron: "17 4 * * 1"
+
+# Strict least-privilege: read-only access only, no write scopes
+permissions:
+  contents: read
+
+concurrency:
+  group: security-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  security-audit-and-build:
+    name: Audit, Type-Check & Build Gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Install dependencies cleanly without lifecycle scripts
+        run: npm ci --ignore-scripts
+
+      - name: Audit npm dependencies
+        run: npm audit --audit-level=moderate
+
+      - name: Type-check TypeScript
+        run: npx tsc --noEmit
+
+      - name: Build production bundle
+        run: npm run build
+
+      - name: Verify production bundle hardening
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          # Fail if any source maps are generated into dist/
+          map_count=$(find dist -type f -name '*.map' | wc -l)
+          if [ "$map_count" -ne 0 ]; then
+            echo "::error::Production source maps detected in dist/ ($map_count files)."
+            exit 1
+          fi
+
+          # Fail if inline data: URIs reappear in emitted CSS (keeps CSP font-src strictly 'self')
+          if grep -Eq 'data:[^;,[:space:])]+' dist/assets/*.css; then
+            echo "::error::Unexpected data: URI detected in production CSS."
+            exit 1
+          fi
+
+          # Fail if unsafe DOM/execution sinks or VITE_ env vars appear in src/ or index.html
+          if grep -rnE 'dangerouslySetInnerHTML|innerHTML|outerHTML|document\.write|insertAdjacentHTML|\beval\s*\(|new\s+Function|VITE_' src/ index.html; then
+            echo "::error::Unsafe JS/DOM sink or VITE_ variable reference detected."
+            exit 1
+          fi
+
+          # Fail if common credential/secret patterns appear in src/ or dist/
+          if grep -rnE '(AIza[0-9A-Za-z_-]{20,}|ghp_[0-9A-Za-z]{20,}|github_pat_[0-9A-Za-z_]{20,}|AKIA[0-9A-Z]{16}|sk_live_[0-9A-Za-z]{16,}|xox[baprs]-[0-9A-Za-z-]{10,}|BEGIN [A-Z ]*PRIVATE KEY)' src/ dist/ index.html; then
+            echo "::error::Potential secret pattern detected in source or bundle."
+            exit 1
+          fi
+
+          # Validate vercel.json JSON syntax and required security headers
+          node -e "
+            const fs = require('fs');
+            const cfg = JSON.parse(fs.readFileSync('vercel.json', 'utf8'));
+            const headers = cfg.headers?.[0]?.headers || [];
+            const keys = new Set(headers.map((h) => h.key.toLowerCase()));
+            const required = [
+              'content-security-policy',
+              'strict-transport-security',
+              'x-content-type-options',
+              'x-frame-options',
+              'referrer-policy',
+              'permissions-policy',
+            ];
+            for (const req of required) {
+              if (!keys.has(req)) {
+                console.error('Missing required security header in vercel.json:', req);
+                process.exit(1);
+              }
+            }
+            const csp = headers.find((h) => h.key.toLowerCase() === 'content-security-policy')?.value || '';
+            if (/unsafe-eval|unsafe-inline|\*/i.test(csp)) {
+              console.error('CSP contains forbidden directive (unsafe-eval, unsafe-inline, or wildcard):', csp);
+              process.exit(1);
+            }
+            console.log('vercel.json header validation passed.');
+          "
